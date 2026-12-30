@@ -188,8 +188,21 @@ make_abs_url() {
 }
 
 extract_index_url() {
-    # Matches both http:// and https:// eportal/index.jsp?... in headers or HTML body
-    grep -oE 'https?://[^"'\'' <>]*eportal/index\.jsp\?[^"'\'' <>]*' "$1" | head -n 1 | tr -d '\r\n'
+    # Matches both http:// and https:// eportal/index.jsp?... (or index.jsp?wlanuserip=...)
+    url="$(grep -oE 'https?://[^"'\'' <>]*eportal/index\.jsp\?[^"'\'' <>]*' "$1" | head -n 1 | tr -d '\r\n')"
+    if [ -z "$url" ]; then
+        url="$(grep -oE 'https?://[^"'\'' <>]*index\.jsp\?[^"'\'' <>]*wlanuserip=[^"'\'' <>]*' "$1" | head -n 1 | tr -d '\r\n')"
+    fi
+    printf '%s' "$url"
+}
+
+sanitize_diag() {
+    printf '%s' "$1" \
+        | tr '\r\n\t' '   ' \
+        | sed -E \
+            -e 's/(mac|wlanuserip|nasip|userIndex|JSESSIONID|token|password|pwd)=[^&;"'\'' <>]*/\1=[REDACTED]/Ig' \
+            -e 's/[[:space:]]+/ /g' \
+        | cut -c1-120
 }
 
 follow_probe() {
@@ -197,17 +210,24 @@ follow_probe() {
     cookie_jar="$2"
     hdr="$WORK_DIR/hdr"
     body="$WORK_DIR/body"
+    diag_file="$WORK_DIR/probe_diag"
     cur="$start_url"
     hop=0
     while [ "$hop" -lt 6 ]; do
         hop=$((hop + 1))
         : > "$hdr"; : > "$body"
-        curl -sS --noproxy '*' -D "$hdr" -o "$body" \
+        http_code="$(curl -sS --noproxy '*' -D "$hdr" -o "$body" -w '%{http_code}' \
              -H "Accept: */*" \
              -H "User-Agent: $USER_AGENT" \
              -b "$cookie_jar" -c "$cookie_jar" \
              --connect-timeout 6 --max-time 12 \
-             "$cur" 2>/dev/null || return 1
+             "$cur" 2>"$WORK_DIR/curl_err")"
+        curl_rc=$?
+        if [ "$curl_rc" -ne 0 ]; then
+            cerr="$(sanitize_diag "$(cat "$WORK_DIR/curl_err" 2>/dev/null)")"
+            printf '[%s h%d curl_rc=%d err=%s] ' "$start_url" "$hop" "$curl_rc" "$cerr" >> "$diag_file"
+            return 1
+        fi
 
         loc="$(sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//p' "$hdr" | head -n 1 | tr -d '\r\n')"
         if [ -n "$loc" ]; then
@@ -215,7 +235,10 @@ follow_probe() {
             case "$abs" in
                 *eportal/index.jsp\?*) printf '%s\n' "$abs"; return 0 ;;
                 *success.jsp*userIndex=*) printf '%s\n' "$abs"; return 0 ;;
-                *redirectortosuccess.jsp*) return 2 ;;
+                *redirectortosuccess.jsp*)
+                    printf '[%s h%d http=%s online_redirect=%s] ' "$start_url" "$hop" "$http_code" "$(sanitize_diag "$abs")" >> "$diag_file"
+                    return 2
+                    ;;
             esac
             cur="$abs"
             continue
@@ -232,12 +255,17 @@ follow_probe() {
             abs="$(make_abs_url "$href" "$cur")"
             case "$abs" in
                 *eportal/index.jsp\?*) printf '%s\n' "$abs"; return 0 ;;
-                *123\.123\.123\.123*) return 2 ;;
+                *123\.123\.123\.123*)
+                    printf '[%s h%d http=%s online_js=123.123.123.123] ' "$start_url" "$hop" "$http_code" >> "$diag_file"
+                    return 2
+                    ;;
             esac
             cur="$abs"
             continue
         fi
 
+        body_snip="$(sanitize_diag "$(cat "$body" 2>/dev/null)")"
+        printf '[%s h%d http=%s body=%s] ' "$start_url" "$hop" "${http_code:-0}" "$body_snip" >> "$diag_file"
         break
     done
     return 1
@@ -245,6 +273,9 @@ follow_probe() {
 
 discover_login_url() {
     cookie_jar="$1"
+    diag_file="$WORK_DIR/probe_diag"
+    : > "$diag_file"
+    saw_online=0
     for probe in "$MAIN_URL" "http://119.29.29.29/" "http://captive.apple.com/hotspot-detect.html"; do
         url="$(follow_probe "$probe" "$cookie_jar")"
         rc=$?
@@ -252,7 +283,11 @@ discover_login_url() {
             printf '%s\n' "$url"
             return 0
         fi
+        [ "$rc" -eq 2 ] && saw_online=1
     done
+    diag="$(cat "$diag_file" 2>/dev/null | cut -c1-480)"
+    [ -n "$diag" ] && log_msg "WARN" "Probe diagnostics: $diag"
+    [ "$saw_online" -eq 1 ] && return 2
     return 1
 }
 
@@ -369,9 +404,14 @@ do_login_once() {
     : > "$cookie_jar"
 
     final_url="$(discover_login_url "$cookie_jar")"
-    if [ -z "$final_url" ]; then
-        log_msg "WARN" "Could not discover ePortal redirect URL (already online or gateway unreachable)"
+    disc_rc=$?
+    if [ "$disc_rc" -eq 2 ]; then
+        log_msg "INFO" "Portal reports already online (no redirect to login page)"
         return 2
+    fi
+    if [ -z "$final_url" ]; then
+        log_msg "WARN" "Could not discover ePortal redirect URL (see Probe diagnostics above)"
+        return 1
     fi
 
     case "$final_url" in

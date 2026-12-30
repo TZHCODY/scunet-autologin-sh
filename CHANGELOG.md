@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.1 (2026-12-30)
+
+### 改进
+- **新增脱敏探测诊断日志**：`follow_probe` / `discover_login_url` 未发现登录重定向时，自动记录每个探针的 `HTTP 状态码`、`curl_rc`、`Location`（如 `redirectortosuccess.jsp`）与响应体摘要（自动脱敏 `mac`、`wlanuserip`、`nasip`、`userIndex`、`JSESSIONID`、`token`、`password` 等字段）。
+- **增强重定向匹配**：`extract_index_url` 兼容无 `/eportal/` 前缀但含 `wlanuserip=` 的 `index.jsp` 跳转；明确区分“网关报告已在线（`rc=2`）”与“未发现登录页/网络不可达（`rc=1`）”。
+
 ## v1.1.0 (2026-12-30)
 
 Fork 自 [The-Brotherhood-of-SCU/scunet-autologin-sh](https://github.com/The-Brotherhood-of-SCU/scunet-autologin-sh)（GPL-3.0）。

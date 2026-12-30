@@ -6,7 +6,7 @@ import pathlib
 import tarfile
 import time
 
-VERSION = "1.1.0-1"
+VERSION = "1.1.1-1"
 PKG_NAME = "luci-app-scunet-login"
 ROOT = pathlib.Path(__file__).resolve().parent
 DIST = ROOT / "dist"
