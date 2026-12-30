@@ -422,6 +422,15 @@ do_login_once() {
     esac
 
     portal_origin="$(printf '%s\n' "$final_url" | sed 's#^\(https\{0,1\}://[^/]*\).*#\1#')/"
+    # SCU netportal.scu.edu.cn forces HTTP->HTTPS 302 on POST (pageInfo & login).
+    # Upgrade http://netportal.scu.edu.cn/ to https:// immediately (and match Referer).
+    case "$portal_origin" in
+        http://netportal.scu.edu.cn/*)
+            portal_origin="https://netportal.scu.edu.cn/"
+            final_url="https://${final_url#http://}"
+            ;;
+    esac
+
     qs_raw="$(printf '%s\n' "$final_url" | sed 's/^[^?]*?//')"
     mac_val="$(printf '%s\n' "$qs_raw" | grep -oE 'mac=[^&]*' | head -n 1 | sed 's/^mac=//')"
     [ -z "$mac_val" ] && mac_val="111111111"
@@ -430,12 +439,14 @@ do_login_once() {
     qs_double="$(url_encode_once "$qs_single")"
 
     page_info="$(fetch_page_info "$portal_origin" "$qs_single" "$cookie_jar")"
-    if [ -z "$page_info" ]; then
+    pw_encrypt="$(json_get_str "$page_info" "passwordEncrypt")"
+    if [ -z "$pw_encrypt" ] && [ "$portal_origin" != "$PORTAL_URL" ]; then
+        log_msg "WARN" "pageInfo from $portal_origin missing passwordEncrypt; retrying with $PORTAL_URL"
         portal_origin="$PORTAL_URL"
         page_info="$(fetch_page_info "$portal_origin" "$qs_single" "$cookie_jar")"
+        pw_encrypt="$(json_get_str "$page_info" "passwordEncrypt")"
     fi
 
-    pw_encrypt="$(json_get_str "$page_info" "passwordEncrypt")"
     pub_mod="$(json_get_str "$page_info" "publicKeyModulus")"
     pub_exp="$(json_get_str "$page_info" "publicKeyExponent")"
 
@@ -447,9 +458,13 @@ do_login_once() {
         fi
         post_pw="$enc_pw"
         post_enc_flag="true"
-    else
+    elif [ "$pw_encrypt" = "false" ]; then
         post_pw="$(url_encode_once "$PASSWORD")"
         post_enc_flag="false"
+    else
+        pi_snip="$(sanitize_diag "$page_info")"
+        log_msg "ERROR" "Invalid pageInfo from $portal_origin (refusing plaintext fallback): $pi_snip"
+        return 1
     fi
 
     service_code="$(get_service_double_encoded)"
@@ -457,8 +472,10 @@ do_login_once() {
 
     post_data="userId=$(url_encode_once "$USERID")&password=${post_pw}&service=${service_code}&queryString=${qs_double}&operatorPwd=&operatorUserId=&validcode=&passwordEncrypt=${post_enc_flag}"
 
+    resp_hdr="$WORK_DIR/login_hdr.txt"
     resp_file="$WORK_DIR/login_resp.txt"
-    http_code="$(curl -sS --noproxy '*' -w '%{http_code}' -o "$resp_file" -X POST \
+    : > "$resp_hdr"; : > "$resp_file"
+    http_code="$(curl -sS --noproxy '*' -D "$resp_hdr" -w '%{http_code}' -o "$resp_file" -X POST \
         -H "Accept: */*" \
         -H "Content-Type: $CONTENT_TYPE" \
         -H "User-Agent: $USER_AGENT" \
@@ -478,7 +495,13 @@ do_login_once() {
         return 0
     fi
 
-    log_msg "ERROR" "Login failed (portal=$portal_origin service=$SERVICE encrypt=$post_enc_flag http=$http_code result=${result_val:-unknown} msg=${msg_val:-empty})"
+    loc_hdr="$(sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//p' "$resp_hdr" | head -n 1 | tr -d '\r\n')"
+    loc_safe=""
+    [ -n "$loc_hdr" ] && loc_safe=" loc=$(sanitize_diag "$loc_hdr")"
+    body_safe=""
+    [ -z "$result_val" ] && [ -z "$msg_val" ] && [ -n "$resp_body" ] && body_safe=" body=$(sanitize_diag "$resp_body")"
+
+    log_msg "ERROR" "Login failed (portal=$portal_origin service=$SERVICE encrypt=$post_enc_flag http=$http_code result=${result_val:-unknown} msg=${msg_val:-empty}${loc_safe}${body_safe})"
     return 1
 }
 

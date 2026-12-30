@@ -35,10 +35,10 @@ OpenWrt / iStoreOS 24.10：
 
 ### 方式一：安装 Release 中的 `.ipk`（推荐）
 
-从 [Releases](https://github.com/TZHCODY/scunet-autologin-sh/releases) 下载最新 `luci-app-scunet-login_1.1.1-1_all.ipk` 并上传到路由器：
+从 [Releases](https://github.com/TZHCODY/scunet-autologin-sh/releases) 下载最新 `luci-app-scunet-login_1.1.2-1_all.ipk` 并上传到路由器：
 
 ```sh
-opkg install luci-app-scunet-login_1.1.1-1_all.ipk
+opkg install luci-app-scunet-login_1.1.2-1_all.ipk
 ```
 
 ### 方式二：克隆仓库一键安装
@@ -83,7 +83,7 @@ opkg remove luci-app-scunet-login
 
 ```sh
 python3 build-ipk.py
-# 输出：dist/luci-app-scunet-login_1.1.1-1_all.ipk
+# 输出：dist/luci-app-scunet-login_1.1.2-1_all.ipk
 ```
 
 ## 安全说明

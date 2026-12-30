@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.2 (2026-12-30)
+
+### 修复
+- **修复 `http://netportal.scu.edu.cn/` 302 导致重连失败（重大修复）**：川大 `http://netportal.scu.edu.cn/eportal/InterFace.do?method=pageInfo` 与 `method=login` 均强制返回 `302 -> https://`。现自动将 `http://netportal.scu.edu.cn/` 升级为 `https://netportal.scu.edu.cn/` 再发 POST（同步更新 `Origin` / `Referer`）。
+- **禁止 `pageInfo` 异常时静默降级为明文密码（安全加固）**：只有 `pageInfo` 明确返回 `"passwordEncrypt":"false"` 时才允许明文提交；若返回空/HTML/302 导致无法读取 `passwordEncrypt`，自动回退 `PORTAL_URL` 重试，仍失败则拒绝明文提交并记录脱敏诊断日志。
+- **补充登录失败诊断**：`Login failed` 日志在 `302`/无 JSON 字段时附带脱敏 `loc` 与响应体摘要。
+
 ## v1.1.1 (2026-12-30)
 
 ### 改进
