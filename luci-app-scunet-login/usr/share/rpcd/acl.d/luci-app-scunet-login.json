@@ -1,0 +1,22 @@
+{
+	"luci-app-scunet-login": {
+		"description": "Allow access to SCUNET auto-login configuration and status",
+		"read": {
+			"ubus": {
+				"scunet-login": [
+					"get_status",
+					"get_logs"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"scunet-login": [
+					"save_config",
+					"service_action"
+				]
+			}
+		}
+	}
+}
+

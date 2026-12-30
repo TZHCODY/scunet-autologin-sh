@@ -1,214 +1,173 @@
 #!/bin/sh
+# SCUNET auto-login script for OpenWrt/iStoreOS (POSIX sh + curl + openssl)
+# Based on The-Brotherhood-of-SCU/scunet-autologin-sh, hardened for SCU ePortal:
+#   - Supports both http:// and https:// portal redirects
+#   - Double URL-encoding for queryString and service (matching SCU login_bch.js)
+#   - Dynamic RSA zero-padded encryption (passwordEncrypt=true) via openssl
+#   - Dual-target ping check + exponential backoff + sanitized persistent log
+#   - Never logs passwords, cookies, or tokens
 
-# Campus network auto-login script - POSIX sh version
-# Compatible with POSIX sh, dash, ash, zsh, and bash when invoked as sh.
+SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || dirname "$0")"
+CONFIG_FILE="${SCUNET_CONFIG:-$SCRIPT_DIR/scunet_config.conf}"
+LOG_FILE="${SCUNET_LOG:-$SCRIPT_DIR/scunet_login.log}"
+MAX_LOG_LINES=500
+KEEP_LOG_LINES=300
 
-# Default configuration
+# Defaults
 MAIN_URL="http://192.168.2.135/"
-USERID="" # Set your campus network username here or in the config file.
-PASSWORD="" # Set your campus network password here or in the config file.
-MAX_ATTEMPTS_ALLOWED=0
-SERVICE="EDUNET"
-PING_HOST="223.5.5.5"
-PING_ATTEMPTS=5
-PING_TIMEOUT=1
-PING_INTERVAL=1
+PORTAL_URL="https://netportal.scu.edu.cn/"
+USERID=""
+PASSWORD=""
+SERVICE="CHINATELECOM"
+PING_HOSTS="223.5.5.5 119.29.29.29"
+PING_ATTEMPTS=3
+PING_TIMEOUT=2
+PING_INTERVAL=2
+CHECK_INTERVAL=5
 HEALTHY_LOG_INTERVAL=300
+MAX_ATTEMPTS_ALLOWED=0
+
+USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+CONTENT_TYPE="application/x-www-form-urlencoded; charset=UTF-8"
+
 LAST_HEALTHY_LOG_TIME=0
+WORK_DIR=""
 
-# Get the script directory in a POSIX-sh friendly way.
-get_script_dir() {
-    script_path="$0"
-
-    case "$script_path" in
-        */*) script_dir="${script_path%/*}" ;;
-        *) script_dir="." ;;
-    esac
-
-    case "$script_dir" in
-        /*) printf '%s\n' "$script_dir" ;;
-        *)
-            saved_pwd=$(pwd)
-            if cd "$script_dir" 2>/dev/null; then
-                pwd
-                cd "$saved_pwd" || exit 1
-            else
-                printf '%s\n' "$script_dir"
-            fi
-            ;;
-    esac
+log_msg() {
+    level="$1"
+    shift
+    msg="$*"
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    line="$ts [$level] $msg"
+    printf '%s\n' "$line" >&2
+    logger -t scunet-login "[$level] $msg" 2>/dev/null || true
+    if [ -n "$LOG_FILE" ]; then
+        umask 077
+        printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
+        chmod 600 "$LOG_FILE" 2>/dev/null || true
+        lines="$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)"
+        if [ "$lines" -gt "$MAX_LOG_LINES" ] 2>/dev/null; then
+            tail -n "$KEEP_LOG_LINES" "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && \
+                mv "${LOG_FILE}.tmp" "$LOG_FILE" && chmod 600 "$LOG_FILE" 2>/dev/null || true
+        fi
+    fi
 }
 
-SCRIPT_DIR=$(get_script_dir)
-CONFIG_FILE="$SCRIPT_DIR/scunet_config.conf"
-
-# Trim leading and trailing whitespace.
 trim() {
     printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
 
-# Load configuration file.
 load_config() {
-    if [ -f "$CONFIG_FILE" ]; then
-        printf "\033[1;93m[Config]\033[0m Loading settings from: %s\n" "$CONFIG_FILE"
+    if [ ! -f "$CONFIG_FILE" ]; then
+        log_msg "ERROR" "Config file not found: $CONFIG_FILE"
+        exit 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        trimmed="$(trim "$line")"
+        case "$trimmed" in
+            ''|\#*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        key="$(trim "${trimmed%%=*}")"
+        val="$(trim "${trimmed#*=}")"
+        case "$val" in
+            \"*\") val="${val#\"}"; val="${val%\"}" ;;
+            \'*\') val="${val#\'}"; val="${val%\'}" ;;
+        esac
+        case "$key" in
+            MAIN_URL) MAIN_URL="$val" ;;
+            PORTAL_URL) PORTAL_URL="$val" ;;
+            USERID) USERID="$val" ;;
+            PASSWORD) PASSWORD="$val" ;;
+            SERVICE) SERVICE="$val" ;;
+            PING_HOSTS) PING_HOSTS="$val" ;;
+            PING_HOST) PING_HOSTS="$val" ;;
+            PING_ATTEMPTS) PING_ATTEMPTS="$val" ;;
+            PING_TIMEOUT) PING_TIMEOUT="$val" ;;
+            PING_INTERVAL) PING_INTERVAL="$val" ;;
+            CHECK_INTERVAL) CHECK_INTERVAL="$val" ;;
+            HEALTHY_LOG_INTERVAL) HEALTHY_LOG_INTERVAL="$val" ;;
+            MAX_ATTEMPTS_ALLOWED) MAX_ATTEMPTS_ALLOWED="$val" ;;
+        esac
+    done < "$CONFIG_FILE"
 
-        while IFS= read -r line || [ -n "$line" ]; do
-            trimmed_line=$(trim "$line")
+    case "$MAIN_URL" in */) ;; *) MAIN_URL="$MAIN_URL/" ;; esac
+    case "$PORTAL_URL" in */) ;; *) PORTAL_URL="$PORTAL_URL/" ;; esac
 
-            case "$trimmed_line" in
-                ''|\#*) continue ;;
-                *=*) ;;
-                *) continue ;;
-            esac
-
-            key=$(trim "${trimmed_line%%=*}")
-            value=$(trim "${trimmed_line#*=}")
-            value=$(printf '%s' "$value" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")
-
-            case "$key" in
-                MAIN_URL) MAIN_URL="$value" ;;
-                USERID) USERID="$value" ;;
-                PASSWORD) PASSWORD="$value" ;;
-                SERVICE) SERVICE="$value" ;;
-                PING_HOST) PING_HOST="$value" ;;
-                PING_ATTEMPTS) PING_ATTEMPTS="$value" ;;
-                PING_TIMEOUT) PING_TIMEOUT="$value" ;;
-                PING_INTERVAL) PING_INTERVAL="$value" ;;
-                HEALTHY_LOG_INTERVAL) HEALTHY_LOG_INTERVAL="$value" ;;
-                MAX_ATTEMPTS_ALLOWED) MAX_ATTEMPTS_ALLOWED="$value" ;;
-            esac
-        done < "$CONFIG_FILE"
-    else
-        printf "\033[1;93m[Config]\033[0m No config file found. Using default settings.\n"
+    if [ -z "$USERID" ] || [ -z "$PASSWORD" ]; then
+        log_msg "ERROR" "USERID or PASSWORD is empty in $CONFIG_FILE"
+        exit 1
     fi
 }
 
-# Normalize configuration values after loading.
-normalize_config() {
-    case "$MAIN_URL" in
-        */) ;;
-        *) MAIN_URL="$MAIN_URL/" ;;
-    esac
-}
-
-USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36"
-CONTENT_TYPE="application/x-www-form-urlencoded; charset=UTF-8"
-
-COOKIE_JAR=""
-RESPONSE_FILE=""
-REDIRECT_FILE=""
-
-make_temp_file() {
-    name="$1"
-    tmp_base="${TMPDIR:-/tmp}"
-    tmp_base="${tmp_base%/}"
-
-    if command -v mktemp >/dev/null 2>&1; then
-        mktemp "$tmp_base/campus_network_${name}.XXXXXX"
-    else
-        temp_file="$tmp_base/campus_network_${name}_$$"
-        : > "$temp_file" || return 1
-        printf '%s\n' "$temp_file"
-    fi
-}
-
-init_temp_files() {
-    COOKIE_JAR=$(make_temp_file cookies) || return 1
-    RESPONSE_FILE=$(make_temp_file response) || return 1
-    REDIRECT_FILE=$(make_temp_file redirect) || return 1
-    return 0
+init_work_dir() {
+    WORK_DIR="$(mktemp -d /tmp/scunet_login.XXXXXX 2>/dev/null || echo "/tmp/scunet_login_$$")"
+    mkdir -p "$WORK_DIR"
+    chmod 700 "$WORK_DIR"
 }
 
 cleanup() {
-    [ -n "$COOKIE_JAR" ] && rm -f "$COOKIE_JAR"
-    [ -n "$RESPONSE_FILE" ] && rm -f "$RESPONSE_FILE"
-    [ -n "$REDIRECT_FILE" ] && rm -f "$REDIRECT_FILE"
+    [ -n "$WORK_DIR" ] && rm -rf "$WORK_DIR"
 }
 
-app_exit() {
-    delay_time="$1"
-    printf "\033[1;93m[Exit]\033[0m The program is exiting.\n" >&2
-    sleep "$delay_time"
-    cleanup
-    exit 0
-}
-
-trap_handler() {
-    printf "\n\033[1;93m[Interrupted]\033[0m User requested exit.\n" >&2
-    app_exit 0
-}
-
-trap 'trap_handler' INT TERM
+trap 'log_msg "INFO" "Exiting on signal"; cleanup; exit 0' INT TERM
 trap 'cleanup' EXIT
 
-check_network_connection_status() {
-    host="${1:-$PING_HOST}"
-    attempts="${2:-$PING_ATTEMPTS}"
-    timeout="${3:-$PING_TIMEOUT}"
-    interval="${4:-$PING_INTERVAL}"
-
+check_online() {
     i=1
-    while [ "$i" -le "$attempts" ]; do
-        if ping -c 1 -W "$timeout" "$host" >/dev/null 2>&1; then
-            return 0
+    while [ "$i" -le "$PING_ATTEMPTS" ]; do
+        for host in $PING_HOSTS; do
+            if ping -c 1 -W "$PING_TIMEOUT" "$host" >/dev/null 2>&1; then
+                return 0
+            fi
+        done
+        if [ "$i" -lt "$PING_ATTEMPTS" ]; then
+            sleep "$PING_INTERVAL"
         fi
-        sleep "$interval"
         i=$((i + 1))
     done
     return 1
 }
 
-current_timestamp() {
-    date +%s 2>/dev/null || printf '0\n'
+url_encode_once() {
+    # RFC 3986 percent-encoding using POSIX awk (zero external deps like jq/perl)
+    printf '%s' "$1" | awk '
+    BEGIN {
+        for (i = 0; i < 256; i++) ord[sprintf("%c", i)] = i
+    }
+    {
+        line = $0
+        for (i = 1; i <= length(line); i++) {
+            c = substr(line, i, 1)
+            if (c ~ /[A-Za-z0-9_.~-]/) printf "%s", c
+            else printf "%%%02X", ord[c]
+        }
+    }'
 }
 
-is_non_negative_integer() {
-    case "$1" in
-        ''|*[!0-9]*) return 1 ;;
-        *) return 0 ;;
-    esac
+url_encode_double() {
+    once="$(url_encode_once "$1")"
+    url_encode_once "$once"
 }
 
-should_log_healthy_status() {
-    now="${1:-$(current_timestamp)}"
-    interval="${HEALTHY_LOG_INTERVAL:-300}"
-    last_log_time="${LAST_HEALTHY_LOG_TIME:-0}"
-
-    is_non_negative_integer "$interval" || interval=300
-    is_non_negative_integer "$now" || now=0
-    is_non_negative_integer "$last_log_time" || last_log_time=0
-
-    if [ "$interval" -eq 0 ]; then
-        LAST_HEALTHY_LOG_TIME="$now"
-        return 0
-    fi
-
-    if [ "$last_log_time" -eq 0 ] || \
-       [ "$now" -lt "$last_log_time" ] || \
-       [ $((now - last_log_time)) -ge "$interval" ]; then
-        LAST_HEALTHY_LOG_TIME="$now"
-        return 0
-    fi
-
-    return 1
-}
-
-get_service_code() {
+get_service_double_encoded() {
+    # Matching SCU login_bch.js: encodeURIComponent(encodeURIComponent(serviceName))
     case "$SERVICE" in
-        "CHINATELECOM")
-            echo "%E7%94%B5%E4%BF%A1%E5%87%BA%E5%8F%A3"
+        CHINATELECOM|"电信出口"|"中国电信")
+            printf '%s' "%25E7%2594%25B5%25E4%25BF%25A1%25E5%2587%25BA%25E5%258F%25A3"
             ;;
-        "CHINAMOBILE")
-            echo "%E7%A7%BB%E5%8A%A8%E5%87%BA%E5%8F%A3"
+        CHINAMOBILE|"移动出口"|"中国移动")
+            printf '%s' "%25E7%25A7%25BB%25E5%258A%25A8%25E5%2587%25BA%25E5%258F%25A3"
             ;;
-        "CHINAUNICOM")
-            echo "%E8%81%94%E9%80%9A%E5%87%BA%E5%8F%A3"
+        CHINAUNICOM|"联通出口"|"中国联通")
+            printf '%s' "%25E8%2581%2594%25E9%2580%259A%25E5%2587%25BA%25E5%258F%25A3"
             ;;
-        "EDUNET")
-            echo "internet"
+        EDUNET|internet|"校园网")
+            printf '%s' "internet"
             ;;
         *)
-            echo "%E7%94%B5%E4%BF%A1%E5%87%BA%E5%8F%A3"
+            url_encode_double "$SERVICE"
             ;;
     esac
 }
@@ -216,452 +175,353 @@ get_service_code() {
 make_abs_url() {
     loc="$1"
     base="$2"
-
     case "$loc" in
-        http://*|https://*)
-            printf '%s\n' "$loc"
-            ;;
+        http://*|https://*) printf '%s\n' "$loc" ;;
         /*)
-            origin=$(printf '%s\n' "$base" | sed 's#^\(https\{0,1\}://[^/]*\).*#\1#')
+            origin="$(printf '%s\n' "$base" | sed 's#^\(https\{0,1\}://[^/]*\).*#\1#')"
             printf '%s%s\n' "$origin" "$loc"
             ;;
         *)
-            base_dir="${base%/*}"
-            printf '%s/%s\n' "$base_dir" "$loc"
+            printf '%s/%s\n' "${base%/*}" "$loc"
             ;;
     esac
 }
 
-extract_location() {
-    sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//p' "$1" | head -n 1 | tr -d '\r\n'
+extract_index_url() {
+    # Matches both http:// and https:// eportal/index.jsp?... in headers or HTML body
+    grep -oE 'https?://[^"'\'' <>]*eportal/index\.jsp\?[^"'\'' <>]*' "$1" | head -n 1 | tr -d '\r\n'
 }
 
-get_redirect_url() {
-    printf "\033[1;93m[Redirect]\033[0m Handling campus network redirects...\n" >&2
-
-    redirect_headers=$(make_temp_file redirect_headers) || return 1
-    redirect_content=$(make_temp_file redirect_content) || {
-        rm -f "$redirect_headers"
-        return 1
-    }
-
-    printf "\033[1;93m[Step 1]\033[0m Requesting main URL: %s\n" "$MAIN_URL" >&2
-    curl -s -i \
-         -H "Accept: */*" \
-         -H "User-Agent: $USER_AGENT" \
-         -c "$COOKIE_JAR" \
-         --connect-timeout 10 \
-         --max-time 30 \
-         "$MAIN_URL" > "$redirect_headers" 2>/dev/null
-
-    if [ $? -ne 0 ]; then
-        printf "\033[1;91m[Redirect failed]\033[0m Could not access the main URL.\n" >&2
-        rm -f "$redirect_headers" "$redirect_content"
-        return 1
-    fi
-
-    first_redirect=$(extract_location "$redirect_headers")
-
-    if [ -z "$first_redirect" ]; then
-        printf "\033[1;91m[Redirect failed]\033[0m First Location header was not found.\n" >&2
-        rm -f "$redirect_headers" "$redirect_content"
-        return 1
-    fi
-
-    first_redirect=$(make_abs_url "$first_redirect" "$MAIN_URL")
-    printf "\033[1;93m[Step 2]\033[0m First redirect URL: %s\n" "$first_redirect" >&2
-
-    : > "$redirect_headers"
-    curl -s -i \
-         -H "Accept: */*" \
-         -H "User-Agent: $USER_AGENT" \
-         -b "$COOKIE_JAR" \
-         -c "$COOKIE_JAR" \
-         --connect-timeout 10 \
-         --max-time 30 \
-         "$first_redirect" > "$redirect_headers" 2>/dev/null
-
-    if [ $? -ne 0 ]; then
-        printf "\033[1;91m[Redirect failed]\033[0m Could not access the first redirect URL.\n" >&2
-        rm -f "$redirect_headers" "$redirect_content"
-        return 1
-    fi
-
-    second_redirect=$(extract_location "$redirect_headers")
-
-    if [ -z "$second_redirect" ]; then
-        printf "\033[1;91m[Redirect failed]\033[0m Second Location header was not found.\n" >&2
-        rm -f "$redirect_headers" "$redirect_content"
-        return 1
-    fi
-
-    second_redirect=$(make_abs_url "$second_redirect" "$first_redirect")
-    printf "\033[1;93m[Step 3]\033[0m Second redirect URL: %s\n" "$second_redirect" >&2
-
-    curl -s \
-         -H "Accept: */*" \
-         -H "User-Agent: $USER_AGENT" \
-         -b "$COOKIE_JAR" \
-         -c "$COOKIE_JAR" \
-         --connect-timeout 10 \
-         --max-time 30 \
-         "$second_redirect" > "$redirect_content" 2>/dev/null
-
-    if [ $? -ne 0 ]; then
-        printf "\033[1;91m[Redirect failed]\033[0m Could not access the external redirect page.\n" >&2
-        rm -f "$redirect_headers" "$redirect_content"
-        return 1
-    fi
-
-    final_url=$(grep -o "http://[^\"']*eportal/index\.jsp?[^\"']*" "$redirect_content" | head -n 1)
-
-    if [ -z "$final_url" ]; then
-        final_url=$(grep -o "http://[^\"']*index\.jsp?[^\"']*" "$redirect_content" | head -n 1)
-    fi
-
-    if [ -z "$final_url" ]; then
-        case "$second_redirect" in
-            *success.jsp*)
-                printf "\033[1;93m[Special case]\033[0m Detected success.jsp; it may already contain userIndex.\n" >&2
-                final_url="$second_redirect"
-                ;;
-        esac
-    fi
-
-    rm -f "$redirect_headers" "$redirect_content"
-
-    if [ -z "$final_url" ]; then
-        printf "\033[1;91m[Redirect failed]\033[0m Could not extract the final login URL from the redirect page.\n" >&2
-        printf "\033[1;93m[Debug]\033[0m Second redirect URL: %s\n" "$second_redirect" >&2
-        return 1
-    fi
-
-    final_url=$(make_abs_url "$final_url" "$second_redirect")
-    printf "\033[1;93m[Step 4]\033[0m Final login URL: %s\n" "$final_url" >&2
-    echo "$final_url"
-    return 0
-}
-
-get_query_string() {
-    final_url="$1"
-
-    printf "\033[1;93m[Parameters]\033[0m Extracting login parameters from the final URL...\n" >&2
-
-    query_string=$(printf '%s\n' "$final_url" | sed 's/^[^?]*?//')
-
-    case "$query_string" in
-        *userIndex=*)
-            printf "\033[1;93m[Special case]\033[0m URL already contains userIndex; login may already be active.\n" >&2
-            user_index=$(printf '%s\n' "$query_string" | grep -o 'userIndex=[^&]*' | sed 's/userIndex=//')
-            if [ -n "$user_index" ]; then
-                printf "\033[1;92m[Already logged in]\033[0m Detected userIndex: %s\n" "$user_index" >&2
-                echo "ALREADY_LOGGED_IN:$user_index"
-                return 0
-            fi
-            ;;
-    esac
-
-    if [ -z "$query_string" ] || [ "$query_string" = "$final_url" ]; then
-        printf "\033[1;91m[Parameter error]\033[0m Could not extract query parameters from the URL.\n" >&2
-        printf "\033[1;93m[Debug]\033[0m Final URL: %s\n" "$final_url" >&2
-        return 1
-    fi
-
-    printf "\033[1;93m[Parameters]\033[0m Query string extracted successfully.\n" >&2
-    echo "$query_string"
-    return 0
-}
-
-url_encode() {
-    string="$1"
-
-    if command -v jq >/dev/null 2>&1; then
-        printf '%s' "$string" | jq -sRr @uri 2>/dev/null && return
-    fi
-
-    if command -v perl >/dev/null 2>&1; then
-        printf '%s' "$string" | perl -MURI::Escape -ne 'print uri_escape($_)' 2>/dev/null && return
-        printf '%s' "$string" | perl -pe 's/([^-_.~A-Za-z0-9])/sprintf("%%%02X", ord($1))/seg' 2>/dev/null && return
-    fi
-
-    printf '%s' "$string" | sed 's/%/%25/g;s/ /%20/g;s/&/%26/g;s/=/%3D/g;s/+/%2B/g;s/?/%3F/g;s/#/%23/g'
-}
-
-autologin() {
-    service_code=$(get_service_code)
-    retry_count=1
-
-    while login_attempts_remaining "$retry_count"; do
-        final_login_url=$(get_redirect_url)
-        if [ $? -ne 0 ]; then
-            handle_connection_error "$retry_count"
-            retry_count=$((retry_count + 1))
-            continue
-        fi
-
-        query_string=$(get_query_string "$final_login_url")
-        if [ $? -ne 0 ]; then
-            handle_connection_error "$retry_count"
-            retry_count=$((retry_count + 1))
-            continue
-        fi
-
-        case "$query_string" in
-            ALREADY_LOGGED_IN:*)
-                user_index="${query_string#ALREADY_LOGGED_IN:}"
-                printf "\033[1;92m[Login successful]\033[0m Already logged in.\n" >&2
-                echo "$user_index"
-                return 0
-                ;;
-        esac
-
-        login_url="${MAIN_URL}eportal/InterFace.do?method=login"
-
-        post_data="userId=$(url_encode "$USERID")"
-        post_data="${post_data}&password=$(url_encode "$PASSWORD")"
-        post_data="${post_data}&service=${service_code}"
-        post_data="${post_data}&queryString=$(url_encode "$query_string")"
-        post_data="${post_data}&operatorPwd="
-        post_data="${post_data}&operatorUserId="
-        post_data="${post_data}&validcode="
-        post_data="${post_data}&passwordEncrypt=false"
-
-        printf "\033[1;93m[Login request]\033[0m %s\n" "$login_url" >&2
-
-        curl -s -X POST \
+follow_probe() {
+    start_url="$1"
+    cookie_jar="$2"
+    hdr="$WORK_DIR/hdr"
+    body="$WORK_DIR/body"
+    cur="$start_url"
+    hop=0
+    while [ "$hop" -lt 6 ]; do
+        hop=$((hop + 1))
+        : > "$hdr"; : > "$body"
+        curl -sS --noproxy '*' -D "$hdr" -o "$body" \
              -H "Accept: */*" \
-             -H "Content-Type: $CONTENT_TYPE" \
              -H "User-Agent: $USER_AGENT" \
-             -b "$COOKIE_JAR" \
-             -c "$COOKIE_JAR" \
-             --connect-timeout 10 \
-             --max-time 30 \
-             -d "$post_data" \
-             "$login_url" > "$RESPONSE_FILE"
+             -b "$cookie_jar" -c "$cookie_jar" \
+             --connect-timeout 6 --max-time 12 \
+             "$cur" 2>/dev/null || return 1
 
-        if [ $? -ne 0 ]; then
-            handle_connection_error "$retry_count"
-            retry_count=$((retry_count + 1))
+        loc="$(sed -n 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//p' "$hdr" | head -n 1 | tr -d '\r\n')"
+        if [ -n "$loc" ]; then
+            abs="$(make_abs_url "$loc" "$cur")"
+            case "$abs" in
+                *eportal/index.jsp\?*) printf '%s\n' "$abs"; return 0 ;;
+                *success.jsp*userIndex=*) printf '%s\n' "$abs"; return 0 ;;
+                *redirectortosuccess.jsp*) return 2 ;;
+            esac
+            cur="$abs"
             continue
         fi
 
-        login_response=$(cat "$RESPONSE_FILE")
+        found="$(extract_index_url "$body")"
+        if [ -n "$found" ]; then
+            printf '%s\n' "$found"
+            return 0
+        fi
 
-        case "$login_response" in
-            *'"result"'*':'*'"success"'*)
-                printf "\033[1;92m[Login successful]\033[0m\n" >&2
+        href="$(grep -oE "location\.href[[:space:]]*=[[:space:]]*['\"][^'\"]+['\"]" "$body" | head -n 1 | sed -E "s/.*['\"]([^'\"]+)['\"].*/\1/")"
+        if [ -n "$href" ] && [ "$href" != "$cur" ]; then
+            abs="$(make_abs_url "$href" "$cur")"
+            case "$abs" in
+                *eportal/index.jsp\?*) printf '%s\n' "$abs"; return 0 ;;
+                *123\.123\.123\.123*) return 2 ;;
+            esac
+            cur="$abs"
+            continue
+        fi
 
-                user_index=$(printf '%s\n' "$login_response" | grep -o '"userIndex"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"userIndex"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-
-                if [ -n "$user_index" ]; then
-                    echo "$user_index"
-                    return 0
-                else
-                    printf "\033[1;91m[Login failed]\033[0m Could not read userIndex from the response.\n" >&2
-                    return 1
-                fi
-                ;;
-            *)
-                error_message=$(printf '%s\n' "$login_response" | grep -o '"message"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-
-                if [ -n "$error_message" ]; then
-                    printf "\033[1;91m[Login failed]\033[0m %s\n" "$error_message" >&2
-                else
-                    printf "\033[1;91m[Login failed]\033[0m Unknown error.\n" >&2
-                    printf "\033[1;93m[Response]\033[0m %s\n" "$login_response" >&2
-                fi
-                return 1
-                ;;
-        esac
+        break
     done
-
-    printf "\033[1;91m[Retry limit reached]\033[0m\n" >&2
     return 1
 }
 
-login_attempts_remaining() {
-    retry_count="$1"
-    max_attempts="${MAX_ATTEMPTS_ALLOWED:-0}"
+discover_login_url() {
+    cookie_jar="$1"
+    for probe in "$MAIN_URL" "http://119.29.29.29/" "http://captive.apple.com/hotspot-detect.html"; do
+        url="$(follow_probe "$probe" "$cookie_jar")"
+        rc=$?
+        if [ "$rc" -eq 0 ] && [ -n "$url" ]; then
+            printf '%s\n' "$url"
+            return 0
+        fi
+    done
+    return 1
+}
 
-    if [ "$max_attempts" = "0" ]; then
+json_get_str() {
+    printf '%s' "$1" | grep -oE "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -n 1 | sed -E "s/\"$2\"[[:space:]]*:[[:space:]]*\"([^\"]*)\"/\1/"
+}
+
+hex_to_bin() {
+    hex="$(printf '%s' "$1" | tr -d ' \n\r\t')"
+    # BusyBox ash safe: avoid xargs -0 dependency by calling printf directly via command substitution
+    esc="$(printf '%s' "$hex" | awk '{for (i=1;i<=length($0);i+=2) printf "\\%03o", ("0x" substr($0,i,2))+0}')"
+    printf '%b' "$esc"
+}
+
+der_len() {
+    n="$1"
+    if [ "$n" -lt 128 ]; then
+        printf '%02x' "$n"
+    elif [ "$n" -lt 256 ]; then
+        printf '81%02x' "$n"
+    else
+        printf '82%04x' "$n"
+    fi
+}
+
+build_rsa_pub_der() {
+    mod_hex="$(printf '%s' "$1" | tr -d ' \n\r\t' | tr 'A-F' 'a-f')"
+    exp_hex="$(printf '%s' "$2" | tr -d ' \n\r\t' | tr 'A-F' 'a-f')"
+    out_file="$3"
+
+    [ $(( ${#mod_hex} % 2 )) -eq 1 ] && mod_hex="0$mod_hex"
+    [ $(( ${#exp_hex} % 2 )) -eq 1 ] && exp_hex="0$exp_hex"
+
+    first_m="$(printf '%s' "$mod_hex" | cut -c1-2)"
+    case "$first_m" in [89a-f]*) mod_hex="00$mod_hex" ;; esac
+    first_e="$(printf '%s' "$exp_hex" | cut -c1-2)"
+    case "$first_e" in [89a-f]*) exp_hex="00$exp_hex" ;; esac
+
+    mod_len=$(( ${#mod_hex} / 2 ))
+    exp_len=$(( ${#exp_hex} / 2 ))
+
+    mod_tlv="02$(der_len "$mod_len")$mod_hex"
+    exp_tlv="02$(der_len "$exp_len")$exp_hex"
+    seq_body="${mod_tlv}${exp_tlv}"
+    seq_tlv="30$(der_len $(( ${#seq_body} / 2 )))$seq_body"
+
+    bit_body="00$seq_tlv"
+    bit_tlv="03$(der_len $(( ${#bit_body} / 2 )))$bit_body"
+
+    alg_id="300d06092a864886f70d0101010500"
+    spki_body="${alg_id}${bit_tlv}"
+    spki_hex="30$(der_len $(( ${#spki_body} / 2 )))$spki_body"
+
+    hex_to_bin "$spki_hex" > "$out_file"
+}
+
+rsa_encrypt_password() {
+    plain_text="$1"
+    mod_hex="$2"
+    exp_hex="$3"
+
+    mod_hex_clean="$(printf '%s' "$mod_hex" | tr -d ' \n\r\t' | tr 'A-F' 'a-f')"
+    [ $(( ${#mod_hex_clean} % 2 )) -eq 1 ] && mod_hex_clean="0$mod_hex_clean"
+    mod_bytes=$(( ${#mod_hex_clean} / 2 ))
+
+    pub_der="$WORK_DIR/pub.der"
+    in_bin="$WORK_DIR/in.bin"
+    out_bin="$WORK_DIR/out.bin"
+
+    build_rsa_pub_der "$mod_hex_clean" "$exp_hex" "$pub_der" || return 1
+
+    plain_len="$(printf '%s' "$plain_text" | wc -c | tr -d ' ')"
+    pad_len=$((mod_bytes - plain_len))
+    if [ "$pad_len" -lt 0 ]; then
+        log_msg "ERROR" "Password+MAC length ($plain_len) exceeds RSA modulus bytes ($mod_bytes)"
+        return 1
+    fi
+
+    : > "$in_bin"
+    i=0
+    while [ "$i" -lt "$pad_len" ]; do
+        printf '\000' >> "$in_bin"
+        i=$((i + 1))
+    done
+    printf '%s' "$plain_text" >> "$in_bin"
+
+    openssl pkeyutl -encrypt -pubin -inkey "$pub_der" -keyform DER \
+        -pkeyopt rsa_padding_mode:none -in "$in_bin" -out "$out_bin" 2>/dev/null || {
+        rm -f "$in_bin" "$out_bin" "$pub_der"
+        return 1
+    }
+
+    cipher_hex="$(hexdump -ve '1/1 "%02x"' "$out_bin")"
+    rm -f "$in_bin" "$out_bin" "$pub_der"
+    printf '%s' "$cipher_hex"
+}
+
+fetch_page_info() {
+    portal_base="$1"
+    qs_single_enc="$2"
+    cookie_jar="$3"
+    curl -sS --noproxy '*' -X POST \
+         -H "Accept: */*" \
+         -H "Content-Type: $CONTENT_TYPE" \
+         -H "User-Agent: $USER_AGENT" \
+         -b "$cookie_jar" -c "$cookie_jar" \
+         --connect-timeout 6 --max-time 12 \
+         -d "queryString=$qs_single_enc" \
+         "${portal_base}eportal/InterFace.do?method=pageInfo" 2>/dev/null
+}
+
+do_login_once() {
+    cookie_jar="$WORK_DIR/cookies.txt"
+    : > "$cookie_jar"
+
+    final_url="$(discover_login_url "$cookie_jar")"
+    if [ -z "$final_url" ]; then
+        log_msg "WARN" "Could not discover ePortal redirect URL (already online or gateway unreachable)"
+        return 2
+    fi
+
+    case "$final_url" in
+        *userIndex=*)
+            log_msg "INFO" "Portal indicates already logged in"
+            return 0
+            ;;
+    esac
+
+    portal_origin="$(printf '%s\n' "$final_url" | sed 's#^\(https\{0,1\}://[^/]*\).*#\1#')/"
+    qs_raw="$(printf '%s\n' "$final_url" | sed 's/^[^?]*?//')"
+    mac_val="$(printf '%s\n' "$qs_raw" | grep -oE 'mac=[^&]*' | head -n 1 | sed 's/^mac=//')"
+    [ -z "$mac_val" ] && mac_val="111111111"
+
+    qs_single="$(url_encode_once "$qs_raw")"
+    qs_double="$(url_encode_once "$qs_single")"
+
+    page_info="$(fetch_page_info "$portal_origin" "$qs_single" "$cookie_jar")"
+    if [ -z "$page_info" ]; then
+        portal_origin="$PORTAL_URL"
+        page_info="$(fetch_page_info "$portal_origin" "$qs_single" "$cookie_jar")"
+    fi
+
+    pw_encrypt="$(json_get_str "$page_info" "passwordEncrypt")"
+    pub_mod="$(json_get_str "$page_info" "publicKeyModulus")"
+    pub_exp="$(json_get_str "$page_info" "publicKeyExponent")"
+
+    if [ "$pw_encrypt" = "true" ] && [ -n "$pub_mod" ] && [ -n "$pub_exp" ]; then
+        enc_pw="$(rsa_encrypt_password "${PASSWORD}>${mac_val}" "$pub_mod" "$pub_exp")"
+        if [ -z "$enc_pw" ]; then
+            log_msg "ERROR" "RSA encryption failed"
+            return 1
+        fi
+        post_pw="$enc_pw"
+        post_enc_flag="true"
+    else
+        post_pw="$(url_encode_once "$PASSWORD")"
+        post_enc_flag="false"
+    fi
+
+    service_code="$(get_service_double_encoded)"
+    login_url="${portal_origin}eportal/InterFace.do?method=login"
+
+    post_data="userId=$(url_encode_once "$USERID")&password=${post_pw}&service=${service_code}&queryString=${qs_double}&operatorPwd=&operatorUserId=&validcode=&passwordEncrypt=${post_enc_flag}"
+
+    resp_file="$WORK_DIR/login_resp.txt"
+    http_code="$(curl -sS --noproxy '*' -w '%{http_code}' -o "$resp_file" -X POST \
+        -H "Accept: */*" \
+        -H "Content-Type: $CONTENT_TYPE" \
+        -H "User-Agent: $USER_AGENT" \
+        -H "Origin: ${portal_origin%/}" \
+        -H "Referer: $final_url" \
+        -b "$cookie_jar" -c "$cookie_jar" \
+        --connect-timeout 8 --max-time 15 \
+        --data-raw "$post_data" \
+        "$login_url" 2>/dev/null)"
+
+    resp_body="$(cat "$resp_file" 2>/dev/null | tr '\r\n' ' ' | cut -c1-240)"
+    result_val="$(json_get_str "$resp_body" "result")"
+    msg_val="$(json_get_str "$resp_body" "message")"
+
+    if [ "$result_val" = "success" ]; then
+        log_msg "INFO" "Login succeeded (portal=$portal_origin service=$SERVICE encrypt=$post_enc_flag http=$http_code)"
         return 0
     fi
 
-    [ "$retry_count" -le "$max_attempts" ]
+    log_msg "ERROR" "Login failed (portal=$portal_origin service=$SERVICE encrypt=$post_enc_flag http=$http_code result=${result_val:-unknown} msg=${msg_val:-empty})"
+    return 1
 }
 
-login_attempt_limit_label() {
-    if [ "${MAX_ATTEMPTS_ALLOWED:-0}" = "0" ]; then
-        printf 'unlimited\n'
-    else
-        printf '%s\n' "${MAX_ATTEMPTS_ALLOWED:-0}"
-    fi
-}
-
-handle_connection_error() {
-    retry_count="$1"
-    countdown=15
-    attempt_limit=$(login_attempt_limit_label)
-
-    while [ "$countdown" -ge 0 ]; do
-        printf "\r\033[1;91m[Network error]\033[0m Login interface request failed. Check the WLAN connection. Retrying in %d seconds: attempt (%d/%s)" \
-               "$countdown" "$retry_count" "$attempt_limit" >&2
-        sleep 1
-        countdown=$((countdown - 1))
-    done
-    printf "\rStarting retry attempt (%d/%s)\n" "$retry_count" "$attempt_limit" >&2
-}
-
-show_user_info() {
-    user_index="$1"
-
-    if [ -z "$user_index" ]; then
-        printf "\033[1;91m[User info error]\033[0m userIndex is empty.\n"
-        return 1
-    fi
-
-    printf "\033[1;93m[User info]\033[0m Fetching online user information...\n"
-
-    user_info_url="${MAIN_URL}eportal/InterFace.do?method=getOnlineUserInfo"
-    post_data="userIndex=$(url_encode "$user_index")"
-
-    count=0
-    while [ "$count" -lt 5 ]; do
-        count=$((count + 1))
-
-        curl -s -X POST \
-             -H "Accept: */*" \
-             -H "Content-Type: $CONTENT_TYPE" \
-             -H "User-Agent: $USER_AGENT" \
-             -b "$COOKIE_JAR" \
-             -c "$COOKIE_JAR" \
-             --connect-timeout 10 \
-             --max-time 30 \
-             -d "$post_data" \
-             "$user_info_url" > "$RESPONSE_FILE"
-
-        if [ $? -eq 0 ]; then
-            user_info=$(cat "$RESPONSE_FILE")
-
-            case "$user_info" in
-                *'"result"'*':'*'"success"'*)
-                    printf "\033[1;92m[OK]\033[0m User information fetched successfully.\n"
-                    break
-                    ;;
-                *'"result"'*':'*'"wait"'*)
-                    printf "\033[1;93m[Waiting]\033[0m User information is incomplete. Retrying (%d/5)...\n" "$count"
-                    ;;
-                *'"result"'*':'*'"fail"'*)
-                    error_msg=$(printf '%s\n' "$user_info" | grep -o '"message"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-                    printf "\033[1;91m[Failed]\033[0m Server error: %s\n" "$error_msg"
-                    return 1
-                    ;;
-                *)
-                    printf "\033[1;93m[Retry]\033[0m Unexpected response format. Retrying (%d/5)...\n" "$count"
-                    ;;
-            esac
-        else
-            printf "\033[1;91m[Error]\033[0m Network request failed. Retrying (%d/5)...\n" "$count"
-        fi
-
-        if [ "$count" -eq 5 ]; then
-            printf "\033[1;91m[User info error]\033[0m Failed after 5 attempts.\n"
-            return 1
-        fi
-
-        sleep 1
-    done
-
-    if [ -z "$user_info" ]; then
-        printf "\033[1;91m[User info error]\033[0m Empty response body.\n"
-        return 1
-    fi
-
-    user_id=$(printf '%s\n' "$user_info" | grep -o '"userId"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"userId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-    service_name=$(printf '%s\n' "$user_info" | grep -o '"service"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"service"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-    user_ip=$(printf '%s\n' "$user_info" | grep -o '"userIp"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"userIp"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-    max_leaving_time=$(printf '%s\n' "$user_info" | grep -o '"maxLeavingTime"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"maxLeavingTime"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
-
-    remaining_time="Unlimited"
-    if [ -n "$max_leaving_time" ]; then
-        remaining_time="$max_leaving_time"
-    fi
-
-    printf "\033[1;92m[User information]\033[0m\n"
-    printf "Campus account: %s\n" "$user_id"
-    printf "Current service: %s\n" "$service_name"
-    printf "Internal IP: %s\n" "$user_ip"
-    printf "Remaining time: %s\n" "$remaining_time"
-}
-
-main() {
+run_check() {
     load_config
-    normalize_config
+    init_work_dir
+    if check_online; then
+        log_msg "INFO" "Check: ONLINE (targets=$PING_HOSTS)"
+    else
+        log_msg "WARN" "Check: OFFLINE (targets=$PING_HOSTS)"
+    fi
+    cookie_jar="$WORK_DIR/check_cookies.txt"
+    : > "$cookie_jar"
+    pi="$(fetch_page_info "$PORTAL_URL" "" "$cookie_jar")"
+    pw_enc="$(json_get_str "$pi" "passwordEncrypt")"
+    pub_exp="$(json_get_str "$pi" "publicKeyExponent")"
+    pub_mod="$(json_get_str "$pi" "publicKeyModulus")"
+    log_msg "INFO" "Check: pageInfo portal=$PORTAL_URL passwordEncrypt=${pw_enc:-missing} pubExp=${pub_exp:-missing} pubModLen=${#pub_mod} service=$SERVICE serviceEncoded=$(get_service_double_encoded)"
+}
 
-    printf "\033[1;92m=== Campus Network Auto Login Script (sh version) ===\033[0m\n"
-    printf "\033[1;93mConfiguration:\033[0m\n"
-    printf "Main URL: %s\n" "$MAIN_URL"
-    printf "User ID: %s\n" "$USERID"
-    printf "Service: %s\n" "$SERVICE"
-    printf "Ping host: %s\n" "$PING_HOST"
-    printf "\n"
+run_selftest_rsa() {
+    load_config
+    init_work_dir
+    cookie_jar="$WORK_DIR/test_cookies.txt"
+    : > "$cookie_jar"
+    pi="$(fetch_page_info "$PORTAL_URL" "" "$cookie_jar")"
+    pub_mod="$(json_get_str "$pi" "publicKeyModulus")"
+    pub_exp="$(json_get_str "$pi" "publicKeyExponent")"
+    [ -n "$pub_mod" ] && [ -n "$pub_exp" ] || { log_msg "ERROR" "Failed to fetch RSA pubkey"; exit 1; }
+    out="$(rsa_encrypt_password "${PASSWORD}>testmac123456" "$pub_mod" "$pub_exp")"
+    [ "${#out}" -eq "${#pub_mod}" ] || { log_msg "ERROR" "RSA length mismatch (${#out} vs ${#pub_mod})"; exit 1; }
+    log_msg "INFO" "RSA selftest OK (cipher_hex_len=${#out})"
+}
 
-    cleanup
-
+run_daemon() {
+    load_config
+    init_work_dir
+    log_msg "INFO" "Started scunet-login daemon (main=$MAIN_URL portal=$PORTAL_URL service=$SERVICE ping=$PING_HOSTS)"
+    fail_count=0
+    attempt=0
     while true; do
-        if check_network_connection_status; then
-            if should_log_healthy_status; then
-                printf "\033[1;92m[No login needed]\033[0m Network connection is working.\n"
+        if check_online; then
+            fail_count=0
+            attempt=0
+            now="$(date +%s)"
+            if [ "$LAST_HEALTHY_LOG_TIME" -eq 0 ] || [ $((now - LAST_HEALTHY_LOG_TIME)) -ge "$HEALTHY_LOG_INTERVAL" ]; then
+                LAST_HEALTHY_LOG_TIME="$now"
+                log_msg "INFO" "Online OK"
             fi
-            sleep 2
+            sleep "$CHECK_INTERVAL"
         else
             LAST_HEALTHY_LOG_TIME=0
-            printf "\033[1;93m[Network check]\033[0m Network connection failed. Starting login flow.\n"
-
-            printf "\033[1;93m[Logging in]\033[0m\n"
-            user_index=$(autologin)
-            login_result=$?
-
-            if [ "$login_result" -eq 0 ] && [ -n "$user_index" ]; then
-                sleep 1
-                show_user_info "$user_index"
+            attempt=$((attempt + 1))
+            if [ "$MAX_ATTEMPTS_ALLOWED" -gt 0 ] && [ "$attempt" -gt "$MAX_ATTEMPTS_ALLOWED" ]; then
+                log_msg "ERROR" "Max attempts ($MAX_ATTEMPTS_ALLOWED) reached; sleeping 60s"
+                sleep 60
+                attempt=0
+                continue
+            fi
+            log_msg "WARN" "Offline detected; running dynamic login (attempt=$attempt)"
+            if do_login_once; then
+                fail_count=0
+                sleep 3
             else
-                printf "\033[1;91m[Login flow error]\033[0m An error occurred during login.\n"
-                printf "\033[1;93m[Retry pending]\033[0m Trying again in 5 seconds.\n"
-                sleep 5
+                fail_count=$((fail_count + 1))
+                case "$fail_count" in
+                    1) delay=5 ;;
+                    2) delay=15 ;;
+                    3) delay=30 ;;
+                    *) delay=60 ;;
+                esac
+                log_msg "WARN" "Retrying in ${delay}s (fail_count=$fail_count)"
+                sleep "$delay"
             fi
         fi
     done
 }
 
-check_dependencies() {
-    missing_deps=""
+case "${1:-daemon}" in
+    --check) run_check ;;
+    --test-rsa) run_selftest_rsa ;;
+    --once) load_config; init_work_dir; do_login_once ;;
+    daemon|"") run_daemon ;;
+    *) printf 'Usage: %s [daemon|--check|--test-rsa|--once]\n' "$0" >&2; exit 2 ;;
+esac
 
-    if ! command -v curl >/dev/null 2>&1; then
-        missing_deps="$missing_deps curl"
-    fi
-
-    if ! command -v ping >/dev/null 2>&1; then
-        missing_deps="$missing_deps ping"
-    fi
-
-    if [ -n "$missing_deps" ]; then
-        printf "\033[1;91m[Dependency check failed]\033[0m Missing dependencies:\n"
-        for dep in $missing_deps; do
-            printf "  - %s\n" "$dep"
-        done
-        printf "\nPlease install the missing dependencies and run this script again.\n"
-        exit 1
-    fi
-}
-
-if [ "${SCUNET_LOGIN_NO_MAIN:-0}" != "1" ]; then
-    check_dependencies
-
-    if ! init_temp_files; then
-        printf "\033[1;91m[Startup error]\033[0m Could not create temporary files.\n" >&2
-        exit 1
-    fi
-
-    main "$@"
-fi

@@ -1,0 +1,14 @@
+{
+	"admin/services/scunet-login": {
+		"title": "SCUNET 登录",
+		"order": 92,
+		"action": {
+			"type": "view",
+			"path": "scunet-login"
+		},
+		"depends": {
+			"acl": [ "luci-app-scunet-login" ]
+		}
+	}
+}
+

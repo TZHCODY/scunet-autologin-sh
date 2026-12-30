@@ -1,350 +1,97 @@
-# SCU Campus Network Auto Login Script
+# SCU Campus Network Auto Login Script (with OpenWrt / iStoreOS LuCI UI)
 
-一个用于四川大学校园网认证页面的自动登录脚本，使用 POSIX `sh` 编写，适合在 Linux、OpenWrt、路由器、WSL、服务器等环境中运行。
+> 本仓库 fork 自 [The-Brotherhood-of-SCU/scunet-autologin-sh](https://github.com/The-Brotherhood-of-SCU/scunet-autologin-sh)（GPL-3.0），针对四川大学锐捷 ePortal 现网做了兼容增强，并新增 **OpenWrt / iStoreOS 24.10 原生 LuCI 管理界面**（`luci-app-scunet-login`）与 `.ipk` 打包脚本。
 
-脚本会定期检测网络连通性。如果网络不可用，它会自动访问校园网认证入口、跟随重定向、提取登录参数并提交账号密码完成登录。
+## v1.1.0 相对上游的核心改进
 
-> 当前版本的终端提示信息为英文，方便在不同系统环境中查看日志。
+- **原生 LuCI 管理界面**：安装后在后台 **「服务 → SCUNET 登录」** 可查看守护/在线/自启状态、PID 与出口，一键启停/自检/RSA 自测/手动重连，在线编辑配置并实时刷新日志（**界面不回传明文密码**）。
+- **动态 RSA 零填充加密（`passwordEncrypt=true`）**：纯 POSIX `sh` + `openssl` 实时构造 DER 公钥加密 `password>mac`，无需 Python / Node / jq。
+- **支持 `https://` 与双重 URL 编码**：同时匹配 `http://` 与 `https://` 门户重定向（兼容 `https://netportal.scu.edu.cn` 与 `http://192.168.2.135/`），使用 BusyBox `awk` 对 `queryString` 和 `service` 执行双重 URL 编码。
+- **双目标探测 + 指数退避 + 持久化滚动日志**：默认同时探测 `223.5.5.5` 与 `119.29.29.29`；全部不可达才重连，失败按 `5s → 15s → 30s → 60s` 退避；日志落盘 `/etc/scunet-login/scunet_login.log`（`0600`，超 500 行保留 300 行），同时写入 `logread`（tag: `scunet-login`）。
+- **安全加固**：强制 `--noproxy '*'`，不带多余 Cookie，配置文件权限 `0600`，日志绝不输出密码或令牌。
 
-## 功能特点
-
-- 使用 `/bin/sh`，不依赖 Bash 专有语法
-- 不需要 Python
-- 支持配置文件，不需要直接修改脚本
-- 自动检测网络是否可用
-- 自动处理校园网多次重定向
-- 支持电信、移动、联通、校园网出口配置
-- 使用临时 cookie 文件保存登录过程状态
-- 支持 `Ctrl+C` 安全退出并清理临时文件
-- 适合长期运行，也适合放到 Linux 服务里开机自启
-
-## 适用场景
-
-适用于使用类似以下认证接口的校园网环境：
-
-```text
-/eportal/InterFace.do?method=login
-/eportal/InterFace.do?method=getOnlineUserInfo
-```
-
-如果你的学校校园网认证页面也是锐捷 ePortal，本脚本可能可以直接使用或稍作修改后使用。
-
-## 文件说明
+## 目录结构
 
 ```text
 .
-├── scunet_login.sh       # 主脚本
-├── scunet_config.conf       # 配置文件，需要自己编辑
-├── examples/openwrt-init.d/scunet-login       # OpenWrt init.d 示例
-└── README.MD
+├── scunet_login.sh               # 增强版自动登录主脚本（POSIX sh + curl + openssl）
+├── scunet_config.conf.example    # 配置模板
+├── install-openwrt.sh            # OpenWrt / iStoreOS 一键安装脚本（含 LuCI UI）
+├── uninstall-openwrt.sh          # 一键卸载脚本
+├── build-ipk.py                  # 无需 SDK 生成通用 noarch .ipk
+├── examples/openwrt-init.d/      # procd 启动脚本
+└── luci-app-scunet-login/        # 原生 LuCI 24.10 前端 + ucode rpcd 后端 + menu/acl
 ```
 
-> 建议保留主脚本文件名 `scunet_login.sh`；如果在 OpenWrt/procd 中改名运行，脚本也会正常启动。
+## 依赖
 
-## 依赖环境
+OpenWrt / iStoreOS 24.10：
 
-必须依赖：
-
-- `sh`
 - `curl`
-- `ping`
-- `sed`
-- `grep`
+- `openssl-util`（提供 `openssl` 命令）
+- `luci-base` 与 `rpcd-mod-ucode`（OpenWrt / iStoreOS 24.10 默认已自带）
 
-可选依赖：
+## 安装方式
 
-- `jq`：用于更可靠地 URL 编码
-- `perl`：没有 `jq` 时用于 URL 编码
+### 方式一：安装 Release 中的 `.ipk`（推荐）
 
-脚本不依赖 Python。
-
-在 Debian / Ubuntu 上安装依赖：
+从 [Releases](https://github.com/TZHCODY/scunet-autologin-sh/releases) 下载 `luci-app-scunet-login_1.1.0-1_all.ipk` 并上传到路由器：
 
 ```sh
-sudo apt update
-sudo apt install curl iputils-ping sed grep
+opkg install luci-app-scunet-login_1.1.0-1_all.ipk
 ```
 
-如果想安装可选依赖：
+### 方式二：克隆仓库一键安装
 
 ```sh
-sudo apt install jq perl
+git clone https://github.com/TZHCODY/scunet-autologin-sh.git
+cd scunet-autologin-sh
+sh install-openwrt.sh
 ```
 
-在 OpenWrt 上安装依赖：
+安装后刷新路由器后台，打开 **「服务 → SCUNET 登录」**：
+
+1. 填写 **学号 / 账号**、**密码** 与 **出口运营商**（宿舍电信宽带选「中国电信」，教学区选「校园网」）；
+2. 点击 **保存并应用**；
+3. 点击 **状态自检** 与 **RSA 自测** 确认正常；
+4. 点击 **启动** 与 **启用自启**。
+
+*(如果路由器之前装有 `luci-app-nettask` 等其他断网重连插件，请先停用避免冲突。)*
+
+## 命令行子命令
 
 ```sh
-opkg update
-opkg install curl iputils-ping
+/etc/scunet-login/scunet_login.sh --check      # 检测在线状态与 pageInfo 公钥/加密配置
+/etc/scunet-login/scunet_login.sh --test-rsa   # 测试 OpenSSL 动态 RSA 加密
+/etc/scunet-login/scunet_login.sh --once       # 仅执行一次登录流程（在线时安全退出）
+/etc/scunet-login/scunet_login.sh daemon       # 前台守护循环（供 procd 调用）
 ```
 
-## 快速开始
-
-克隆项目或下载脚本后，进入脚本所在目录：
+## 卸载
 
 ```sh
-chmod +x scunet_login.sh
+# 若通过脚本安装
+sh uninstall-openwrt.sh
+
+# 若通过 opkg 安装
+opkg remove luci-app-scunet-login
 ```
 
-修改配置文件：
+配置与日志保留在 `/etc/scunet-login/`，如需彻底清除请手动删除该目录。
+
+## 本地打包 `.ipk`
 
 ```sh
-vi scunet_config.conf
+python3 build-ipk.py
+# 输出：dist/luci-app-scunet-login_1.1.0-1_all.ipk
 ```
 
-如果仓库里没有示例配置文件，可以自己新建：
+## 安全说明
 
-```sh
-cat > scunet_config.conf <<'EOF'
-MAIN_URL="http://192.168.2.135/"
-USERID="你的校园网账号"
-PASSWORD="你的校园网密码"
-SERVICE="CHINATELECOM"
-PING_HOST="223.5.5.5"
-PING_ATTEMPTS="10"
-PING_TIMEOUT="1"
-PING_INTERVAL="1"
-HEALTHY_LOG_INTERVAL="300"
-MAX_ATTEMPTS_ALLOWED="0"
-EOF
-```
+- 配置文件 `/etc/scunet-login/scunet_config.conf` 包含校园网账号与密码，权限为 `0600`（仅 `root` 可读）。
+- 请勿将真实 `.conf`、`.log` 或包含 `webvpn-token` / `JSESSIONID` 的抓包提交到任何仓库。
+- 仅限本人在自有设备上使用，请遵守学校校园网使用规定。
 
-运行脚本：
+## 开源协议
 
-```sh
-./scunet_login.sh
-```
-
-如果系统默认不允许直接执行，可以使用：
-
-```sh
-sh scunet_login.sh
-```
-
-停止脚本：
-
-```text
-Ctrl+C
-```
-
-## 配置说明
-
-配置文件必须和脚本放在同一个目录，文件名为：
-
-```text
-scunet_config.conf
-```
-
-可用配置项如下：
-
-| 配置项 | 说明 | 示例 |
-|---|---|---|
-| `MAIN_URL` | 校园网认证入口地址 | `http://192.168.2.135/` |
-| `USERID` | 校园网账号 | `2025000000000` |
-| `PASSWORD` | 校园网密码 | `123456` |
-| `SERVICE` | 网络出口服务 | `CHINATELECOM` |
-| `PING_HOST` | 用于检测网络是否连通的主机 | `202.115.32.49` |
-| `PING_ATTEMPTS` | 每轮检测 ping 的次数 | `10` |
-| `PING_TIMEOUT` | 单次 ping 超时时间，单位通常为秒 | `1` |
-| `PING_INTERVAL` | 两次 ping 之间的间隔 | `1` |
-| `HEALTHY_LOG_INTERVAL` | 网络正常时日志打印间隔，单位秒；设为 `0` 可恢复每轮打印 | `300` |
-| `MAX_ATTEMPTS_ALLOWED` | 登录失败后的最大重试次数；设为 `0` 表示无限重试 | `0` |
-
-### SERVICE 可选值
-
-| 值 | 含义 |
-|---|---|
-| `CHINATELECOM` | 电信出口 |
-| `CHINAMOBILE` | 移动出口 |
-| `CHINAUNICOM` | 联通出口 |
-| `EDUNET` | 校园网 / 教育网出口 |
-
-如果不确定自己该填哪个，可以先在网页端手动登录一次，观察登录页面中运营商选项的名称。
-
-## 推荐的配置文件写法
-
-```conf
-MAIN_URL="http://192.168.2.135/"
-USERID="2025000000000"
-PASSWORD="your_password_here"
-SERVICE="EDUNET"
-PING_HOST="223.5.5.5"
-PING_ATTEMPTS="10"
-PING_TIMEOUT="1"
-PING_INTERVAL="1"
-HEALTHY_LOG_INTERVAL="300"
-MAX_ATTEMPTS_ALLOWED="0"
-```
-
-
-## 开机自启示例：systemd
-
-适用于普通 Linux 服务器、迷你主机、部分支持 systemd 的发行版。
-
-假设脚本路径为：
-
-```text
-/home/yourname/scunet-autologin-sh/scunet_login.sh
-```
-
-创建服务文件：
-
-```sh
-sudo nano /etc/systemd/system/scunet-login.service
-```
-
-写入以下内容，注意修改 `WorkingDirectory` 和 `ExecStart`：
-
-```ini
-[Unit]
-Description=Campus Network Auto Login
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=/home/yourname/scunet-autologin-sh
-ExecStart=/bin/sh /home/yourname/scunet-autologin-sh/scunet_login.sh
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-启用并启动服务：
-
-```sh
-sudo systemctl daemon-reload
-sudo systemctl enable scunet-login.service
-sudo systemctl start scunet-login.service
-```
-
-查看运行状态：
-
-```sh
-systemctl status scunet-login.service
-```
-
-查看日志：
-
-```sh
-journalctl -u scunet-login.service -f
-```
-
-## OpenWrt 使用建议
-
-OpenWrt 环境下可以把脚本放到 `/root/` 或 `/usr/bin/`，例如：
-
-```sh
-chmod +x /root/scunet_login.sh
-sh /root/scunet_login.sh
-```
-
-如果要长期运行，建议使用 `procd`、`screen`、`tmux` 或者放入你自己的守护脚本中。
-使用 `procd` 时请让脚本作为前台进程运行；脚本如果立刻退出，即使退出码为 `0`，也会被 procd 反复拉起并显示 crash loop。
-
-仓库里提供了一个 OpenWrt `init.d` 示例，可以按需调整脚本路径后安装：
-
-```sh
-cp examples/openwrt-init.d/scunet-login /etc/init.d/scunet-login
-chmod +x /etc/init.d/scunet-login
-/etc/init.d/scunet-login enable
-/etc/init.d/scunet-login start
-```
-
-查看日志：
-
-```sh
-logread -f -e scunet-login
-```
-
-不建议直接用普通 cron 每分钟启动一次，因为本脚本本身是长期循环运行的程序，重复启动可能造成多个实例同时登录。
-
-## 安全提醒
-
-配置文件里会保存校园网账号和密码。请注意：
-
-1. 不要把自己的真实配置文件上传到 GitHub。
-2. 不要把自己的账号密码发给别人。
-3. 建议把配置文件加入 `.gitignore`。
-
-推荐的 `.gitignore`：
-
-```gitignore
-*.conf
-*.log
-```
-
-## 常见问题
-
-### 1. 提示 Missing dependencies
-
-说明系统缺少必要命令。请先安装 `curl` 和 `ping`。
-
-Debian / Ubuntu：
-
-```sh
-sudo apt install curl iputils-ping
-```
-
-OpenWrt：
-
-```sh
-opkg install curl iputils-ping
-```
-
-### 2. 一直显示 Network connection failed
-
-可能原因：
-
-- 设备没有连接校园网 Wi-Fi
-- `PING_HOST` 在当前网络下不可达
-- 学校防火墙屏蔽了 ICMP ping
-- 认证入口地址 `MAIN_URL` 填错
-
-可以尝试把 `PING_HOST` 换成一个内网或公网可 ping 的地址，例如学校 DNS、网关、校园网首页地址对应的 IP。
-
-### 3. Redirect failed
-
-可能原因：
-
-- `MAIN_URL` 不是正确的认证入口
-- 学校认证系统的重定向流程和脚本预设的不一样
-- 当前已经登录，但门户没有返回脚本能识别的 `success.jsp` 或 `userIndex`
-- 校园网系统更新了页面格式
-
-可以先浏览器手动打开 `MAIN_URL`，确认是否会跳转到认证页面。
-
-### 4. Login failed
-
-可能原因：
-
-- 账号或密码错误
-- `SERVICE` 选择错误
-- 账号已经在其他设备在线
-- 学校限制了同时在线设备数量
-- 认证接口增加了验证码、加密或其他校验
-
-### 5. 手动登录成功时脚本会怎样？
-
-如果你在脚本尝试登录的同时手动登录成功，通常不会造成严重问题。脚本下一轮网络检测成功后会停止登录流程，并提示网络已经可用。
-
-在少数情况下，脚本可能已经进入了一次登录流程，它会先完成当前请求或等待一次重试，然后再发现网络已经恢复。这通常只会造成日志上出现一次失败或重试，不会影响已经成功的手动登录。
-
-## 已知限制
-
-- 主要面向 Linux / BusyBox / OpenWrt 环境。
-- 如果学校认证系统启用了验证码、复杂加密、二维码登录，本脚本可能无法直接使用。
-- 如果认证页面结构发生变化，可能需要调整重定向 URL 提取逻辑。
-- 本脚本是自用学习工具，不保证适用于所有校园网环境。
-
-## 免责声明
-
-本项目仅供学习和个人使用。请遵守学校网络使用规定，不要用于绕过学校管理策略、共享账号、恶意占用网络资源或其他违规用途。
-
-使用本脚本造成的账号、网络、设备或其他问题，由使用者自行承担责任。
-
-## License
-
-GPL-3.0 License
+GPL-3.0，参见 [LICENSE](LICENSE)。
